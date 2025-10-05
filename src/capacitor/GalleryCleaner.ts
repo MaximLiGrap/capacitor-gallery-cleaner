@@ -1,5 +1,5 @@
 import { registerPlugin } from '@capacitor/core'
-
+export type FaceItem = { uri: string; faces: number; faceScore: number }
 export type MediaItem = {
     id: string
     uri: string
@@ -33,6 +33,10 @@ export interface GalleryCleanerPlugin {
     requestUntrash(params: { uris: string[] }): Promise<{ status: string }>
     getWebPathForUri(params: { uri: string }): Promise<{ filePath: string }>
     clearFullresCache(): Promise<{ status: string }>
+    setFullresCacheLimits(params: { maxBytesMb?: number; maxFiles?: number }): Promise<{ status: string }>
+    getFullresCacheInfo(): Promise<{ dir: string; files: number; totalBytes: number; limitBytes: number; limitFiles: number }>
+    faceMetrics(params: { uris: string[] }): Promise<{ items: FaceItem[] }>
+
 }
 
 export const GalleryCleaner = registerPlugin<GalleryCleanerPlugin>('GalleryCleaner')

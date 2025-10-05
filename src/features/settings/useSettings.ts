@@ -7,7 +7,9 @@ export type AppSettings = {
     bigVideoMb: number        // видео ≥ этого порога считаются “большими”
     screenshotDays: number    // старше N дней — предлагать удалить (0 = все)
     maxImages: number         // сколько фото сканировать за проход
-    deleteMode: 'trash' | 'delete' // удаление в корзину или насовсем
+    deleteMode: 'trash' | 'delete'// удаление в корзину или насовсем
+    hdCacheMb: number
+    hdCacheMaxFiles: number
 }
 
 const DEFAULTS: AppSettings = {
@@ -16,7 +18,9 @@ const DEFAULTS: AppSettings = {
     bigVideoMb: 100,
     screenshotDays: 30,
     maxImages: 1200,
-    deleteMode: 'trash'
+    deleteMode: 'trash',
+    hdCacheMb: 300,
+    hdCacheMaxFiles: 1000
 }
 
 const KEY = 'settings/v1'

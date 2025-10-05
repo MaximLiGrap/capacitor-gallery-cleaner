@@ -3,8 +3,8 @@ import { mediaService } from '../services/mediaService'
 import { groupNearDuplicates } from '../utils/groupNearDuplicates'
 import type { ScanState } from '../types'
 import type { MediaItem } from '@/capacitor/GalleryCleaner'
-import { getKnownMetrics, saveMetrics } from '../services/metricsService'
 import { useSettings } from '@/features/settings/useSettings'
+import { getKnownMetrics, saveMetrics, getKnownFaces, saveFaceMetrics } from '../services/metricsService'
 const { settings } = useSettings()
 
 
@@ -26,6 +26,7 @@ const state = reactive<ScanState>({
     bigVideos: [],
     sharpByUri: new Map()
 })
+const faceByUri = reactive(new Map<string, { faces: number; faceScore: number }>())
 let abortScan = false
 function cancelScan()
 {abortScan = true
@@ -127,6 +128,23 @@ async function scan() {
             settings.dupHamming
           )
 
+        // 3.1) Лица — считаем только для участников групп дубликатов
+         const groupUris = Array.from(new Set(state.dupGroups.flat()))
+          if (groupUris.length) {
+            const itemsInGroups = state.items.filter(it => groupUris.includes(it.uri))
+                const itemLookup = new Map(itemsInGroups.map(i => [i.uri, i]))
+               const { known: knownFaces, missing: missingFaces } = await getKnownFaces(itemsInGroups)
+            for (const [u, v] of knownFaces.entries()) faceByUri.set(u, v)
+            const FBATCH = 100
+                for (let i = 0; i < missingFaces.length; i += FBATCH) {
+                  if (abortScan) break
+                  const slice = missingFaces.slice(i, i + FBATCH)
+                     const res = await mediaService.faceMetrics(slice)
+                      for (const r of res) faceByUri.set(r.uri, { faces: r.faces, faceScore: r.faceScore })
+                  await saveFaceMetrics(res, itemLookup)
+                }
+          }
+
     // 4) Размытые
     // храним все; порог применяем в UI/подсчётах
     state.blurry = hashResults.map(h => ({ uri: h.uri, sharpness: h.sharpness }))
@@ -167,6 +185,7 @@ export function useCleaner() {
         deleteBatch,
         screenshots,
         oldScreenshots,
-        cancelScan
+        cancelScan,
+        faceByUri
     }
 }

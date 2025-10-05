@@ -56,9 +56,20 @@ export const mediaService = {
             fullLoading.delete(uri)
         }
     },
+    async getFullresCacheInfo() {
+        try { return await GalleryCleaner.getFullresCacheInfo() }
+        catch { return { dir: '', files: 0, totalBytes: 0, limitBytes: 0, limitFiles: 0 } }
+    },
+    async setFullresCacheLimits(maxBytesMb?: number, maxFiles?: number) {
+        return GalleryCleaner.setFullresCacheLimits({ maxBytesMb, maxFiles })
+    },
 
     async clearFullresCache() {
         fullCache.clear()
         await GalleryCleaner.clearFullresCache().catch(() => null)
+    },
+    async faceMetrics(uris: string[]) {
+        const { items } = await GalleryCleaner.faceMetrics({ uris })
+        return items // { uri, faces, faceScore }[]
     }
 }

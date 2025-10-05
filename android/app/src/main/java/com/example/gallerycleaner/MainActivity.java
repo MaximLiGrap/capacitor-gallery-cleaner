@@ -1,12 +1,13 @@
-package com.example.gallerycleaner
+package com.example.gallerycleaner;
 
-import android.os.Bundle
-import com.getcapacitor.BridgeActivity
-import com.example.gallerycleaner.plugins.GalleryCleanerPlugin
+import android.os.Bundle;
+import com.getcapacitor.BridgeActivity;
+import com.example.gallerycleaner.plugins.GalleryCleanerPlugin;
 
-class MainActivity : BridgeActivity() {
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    registerPlugin(GalleryCleanerPlugin::class.java)
+public class MainActivity extends BridgeActivity {
+  @Override
+  protected void onCreate(Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+    registerPlugin(GalleryCleanerPlugin.class);
   }
 }

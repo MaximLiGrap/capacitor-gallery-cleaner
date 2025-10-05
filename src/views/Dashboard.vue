@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useDupSelection } from '@/features/cleaner/composables/useDupSelection'
-import { onMounted, computed, ref } from 'vue'
+import { onMounted, computed, ref, watch } from 'vue'
 import { useCleaner } from '@/features/cleaner/composables/useCleaner'
 import FeatureCard from '@/components/FeatureCard.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
@@ -13,13 +13,39 @@ import { useSettings, loadSettings } from '@/features/settings/useSettings'
 import Tooltip from '@/components/Tooltip.vue'
 import { fmtBytes, fmtDate } from '@/features/cleaner/utils/format'
 import { mediaService } from '@/features/cleaner/services/mediaService'
-const { state, itemByUri, freedPotential, ensurePermissions, scan, deleteBatch, screenshots, oldScreenshots, cancelScan } = useCleaner()
+const { state, itemByUri, freedPotential, ensurePermissions, scan, deleteBatch, screenshots, oldScreenshots, cancelScan, faceByUri } = useCleaner()
 const { settings, deleteToTrash } = useSettings()
 
 const sel = useDupSelection()
 const selectedBytes = computed(() =>
     sel.list.value.reduce((sum, u) => sum + (itemByUri.value.get(u)?.size || 0), 0)
 )
+
+function computeBestInGroup(g: string[]) {
+  let best = g[0]
+  for (const u of g) {
+    const a = faceByUri.get(u) || { faces: 0, faceScore: 0 }
+    const b = faceByUri.get(best) || { faces: 0, faceScore: 0 }
+    if (a.faces > 0 && b.faces === 0) { best = u; continue }
+    if (a.faces > 0 && b.faces > 0 && a.faceScore > b.faceScore + 1e-6) { best = u; continue }
+    const itU = itemByUri.value.get(u)
+    const itB = itemByUri.value.get(best)
+    const sharpU = state.sharpByUri.get(u) ?? 0
+    const sharpB = state.sharpByUri.get(best) ?? 0
+    const baseU = (itU ? (sharpU + itU.width * itU.height / 1e6 + itU.size / (1024 * 1024) * 0.1) : -Infinity)
+    const baseB = (itB ? (sharpB + itB.width * itB.height / 1e6 + itB.size / (1024 * 1024) * 0.1) : -Infinity)
+    if (baseU > baseB) best = u
+  }
+  return best
+}
+
+function autoSelectAllGroupsExceptBest() {
+  for (const g of state.dupGroups) {
+    if (g.length <= 1) continue
+    const best = computeBestInGroup(g)
+    sel.select(g.filter(u => u !== best))
+  }
+}
 
 function getMeta(uri: string) {
    const it = itemByUri.value.get(uri)
@@ -51,22 +77,6 @@ const showViewer = ref(false)
             if (viewerUris.value.length === 0) showViewer.value = false
             else if (viewerStart.value >= viewerUris.value.length) viewerStart.value = viewerUris.value.length - 1
           }
-
-// Быстрый автовыбор “кроме лучшего” для всех групп
-function autoSelectAllGroupsExceptBest() {
-  for (const g of state.dupGroups) {
-    if (g.length <= 1) continue
-    // вычислим лучший по той же формуле, что и в компоненте
-    let best = g[0], bestScore = -Infinity
-    for (const u of g) {
-      const it = itemByUri.value.get(u)
-      const sharp = state.sharpByUri.get(u) ?? 0
-      const s = it ? (sharp * 1.0 + (it.width * it.height) / 1e6 + it.size / (1024 * 1024) * 0.1) : 0
-      if (s > bestScore) { best = u; bestScore = s }
-    }
-    sel.select(g.filter(u => u !== best))
-  }
-}
 
 async function deleteSelected() {
   const uris = sel.list.value
@@ -132,9 +142,15 @@ function onDeletePermanent(uris: string[]) {
 const blurryToDelete = computed(() => state.blurry.filter(b => b.sharpness < settings.blurThreshold).map(b => b.uri))
 const showSettings = ref(false)
 
+watch(() => [settings.hdCacheMb, settings.hdCacheMaxFiles], ([mb, files]) => {
+  mediaService.setFullresCacheLimits(mb as number, files as number).catch(() => null)
+})
 
 onMounted(async () => {
-  try { await Promise.all([ensurePermissions(), loadSettings()]) } catch (e) { console.error(e) }
+  try {
+    await Promise.all([ensurePermissions(), loadSettings()])
+    await mediaService.setFullresCacheLimits(settings.hdCacheMb, settings.hdCacheMaxFiles)
+  } catch (e) { console.error(e) }
 
 })
 </script>
@@ -170,6 +186,7 @@ onMounted(async () => {
               :uris="g"
               :itemByUri="itemByUri"
               :sharpByUri="state.sharpByUri"
+              :faceByUri="faceByUri"
               :isSelected="sel.isSelected"
               :toggleSelect="sel.toggle"
               :selectUris="sel.select"

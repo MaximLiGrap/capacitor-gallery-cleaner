@@ -1,3 +1,16 @@
 html, body, #app { height: 100%; margin: 0; background: #fafafa; color: #111; }
 button { cursor: pointer; }
 details > summary { cursor: pointer; }
+
+/* Блокируем прокрутку body, если в документе есть модалка или фуллскрин-вьювер */
+@supports selector(body:has(*)) {
+    body:has(.overlay),
+    body:has(.fs) {
+        overflow: hidden;
+    }
+}
+
+/* Чтобы не было прокрутки за пределы модалки (scroll chaining) */
+.overlay, .fs {
+    overscroll-behavior: contain;
+}

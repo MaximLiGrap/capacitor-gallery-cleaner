@@ -19,6 +19,12 @@ import java.io.InputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import android.graphics.ImageDecoder
+import androidx.exifinterface.media.ExifInterface
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @CapacitorPlugin(
   name = "GalleryCleaner",
@@ -38,6 +44,46 @@ class GalleryCleanerPlugin : Plugin() {
     private const val REQUEST_UNTRASH = 9913
   }
 
+  private var faceDetector: FaceDetector? = null
+  private fun getFaceDetector(): FaceDetector {
+    if (faceDetector == null) {
+      val opts = FaceDetectorOptions.Builder()
+        .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+        .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+        .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+        .build()
+      faceDetector = FaceDetection.getClient(opts)
+    }
+    return faceDetector!!
+  }
+
+  private fun readRotationDegrees(uri: android.net.Uri): Int {
+    return try {
+      context.contentResolver.openInputStream(uri).use { ins ->
+        if (ins == null) return 0
+        val exif = ExifInterface(ins)
+        when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+          ExifInterface.ORIENTATION_ROTATE_90 -> 90
+          ExifInterface.ORIENTATION_ROTATE_180 -> 180
+          ExifInterface.ORIENTATION_ROTATE_270 -> 270
+          else -> 0
+        }
+      }
+    } catch (_: Exception) { 0 }
+  }
+
+  // Небольшая обёртка: ограниченный по времени ожидатель Task
+  private fun <T> awaitTask(task: com.google.android.gms.tasks.Task<T>, timeoutMs: Long = 2000): T? {
+    val latch = CountDownLatch(1)
+    var res: T? = null
+    var err: Exception? = null
+    task.addOnSuccessListener { r -> res = r; latch.countDown() }
+      .addOnFailureListener { e -> err = e; latch.countDown() }
+    latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+    if (err != null) return null
+    return res
+  }
+
   private fun needPerms(): Array<String> {
     return if (Build.VERSION.SDK_INT >= 33) arrayOf("images", "video") else arrayOf("readExternal")
   }
@@ -54,54 +100,255 @@ class GalleryCleanerPlugin : Plugin() {
     }
   }
 
-  @PluginMethod
-  fun getWebPathForUri(call: PluginCall) {
-    val uriStr = call.getString("uri")
-    if (uriStr == null) { call.reject("uri required"); return }
-    bridge.executorService.execute {
-      try {
-        val uri = android.net.Uri.parse(uriStr)
-        // Считаем ID/size/dateModified/mime для ключа файла
-        val projection = arrayOf(
-          MediaStore.MediaColumns._ID,
-          MediaStore.MediaColumns.SIZE,
-          MediaStore.MediaColumns.DATE_MODIFIED,
-          MediaStore.MediaColumns.MIME_TYPE
-        )
-        var id = "0"; var size = 0L; var mod = 0L; var mime: String? = null
-        context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
-          if (c.moveToFirst()) {
-            id = c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
-            size = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE))
-            mod = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED))
-            mime = c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE))
+  // Лимиты HD-кэша
+  private var fullresLimitBytes = 300L * 1024 * 1024 // 300 МБ
+  private var fullresLimitFiles = 1000
+
+  private fun fullresDir(): File {
+    val dir = File(context.cacheDir, "gc_fullres")
+    if (!dir.exists()) dir.mkdirs()
+    return dir
+  }
+
+  private fun enforceFullresCacheLimits() {
+    val dir = fullresDir()
+    val files = dir.listFiles()?.filter { it.isFile }?.toMutableList() ?: return
+    var total = files.sumOf { it.length() }
+    if (total <= fullresLimitBytes && files.size <= fullresLimitFiles) return
+    files.sortBy { it.lastModified() } // старые сначала
+    var i = 0
+    while ((total > fullresLimitBytes || (files.size - i) > fullresLimitFiles) && i < files.size) {
+      val f = files[i++]
+      total -= f.length()
+      f.delete()
+    }
+  }
+
+    @PluginMethod
+    fun faceMetrics(call: PluginCall) {
+      val urisArr = call.getArray("uris")
+      if (urisArr == null || urisArr.length() == 0) { call.reject("uris[] required"); return }
+
+      bridge.executorService.execute {
+        try {
+          val detector = getFaceDetector()
+          val out = JSArray()
+          for (i in 0 until urisArr.length()) {
+            val uri = android.net.Uri.parse(urisArr.getString(i))
+            try {
+              // Декодим не очень крупно (макс сторона ~1024), этого достаточно для детекции
+              val bmp = decodeScaledBitmap(uri, 1024, 1024)
+              val rot = readRotationDegrees(uri)
+              val image = InputImage.fromBitmap(bmp, rot)
+              val faces = awaitTask(detector.process(image), 2500) ?: emptyList<Face>()
+              // Считаем faceScore: крупность и центрированность лучшего лица
+              val W = bmp.width.toDouble(); val H = bmp.height.toDouble()
+              val diag = Math.hypot(W, H)
+              var best = 0.0
+              for (f in faces) {
+                val bb = f.boundingBox
+                val area = (bb.width().toDouble() * bb.height().toDouble()) / (W * H) // 0..1
+                val cx = bb.centerX().toDouble(); val cy = bb.centerY().toDouble()
+                val dc = Math.hypot(cx - W / 2.0, cy - H / 2.0) / (diag / 2.0) // 0=center .. 1=edge
+                val centerBonus = 1.0 - Math.min(1.0, dc) // 1 в центре, 0 на краю
+                val score = area * (0.5 + 0.5 * centerBonus) // 0..~0.5
+                if (score > best) best = score
+              }
+              bmp.recycle()
+              val o = JSObject()
+              o.put("uri", uri.toString())
+              o.put("faces", faces.size)
+              o.put("faceScore", best)
+              out.put(o)
+            } catch (_: Exception) {
+              val o = JSObject().put("uri", uri.toString()).put("faces", 0).put("faceScore", 0.0)
+              out.put(o)
+            }
           }
+          call.resolve(JSObject().put("items", out))
+        } catch (e: Exception) {
+          call.reject("faceMetrics error: ${e.message}")
         }
-        val ext = mimeToExt(mime)
-        val dir = File(context.cacheDir, "gc_fullres")
-        if (!dir.exists()) dir.mkdirs()
-        val name = "${id}_${size}_${mod}.$ext"
-        val outFile = File(dir, name)
-        if (!outFile.exists() || outFile.length() != size) {
-          context.contentResolver.openInputStream(uri).use { input ->
-            if (input == null) throw Exception("openInputStream null")
-            FileOutputStream(outFile).use { out ->
-              val buf = ByteArray(64 * 1024)
-              while (true) {
-                val r = input.read(buf)
-                if (r <= 0) break
-                out.write(buf, 0, r)
+      }
+    }
+    @PluginMethod
+    fun getWebPathForUri(call: PluginCall) {
+      val uriStr = call.getString("uri")
+      if (uriStr == null) { call.reject("uri required"); return }
+      bridge.executorService.execute {
+        try {
+          val uri = android.net.Uri.parse(uriStr)
+          val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT
+          )
+          var id = "0"; var size = 0L; var mod = 0L; var mime: String? = null
+          var w = 0; var h = 0
+          context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+              id = c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
+              size = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE))
+              mod = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED))
+              mime = c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE))
+              val wIdx = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+              val hIdx = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+              if (wIdx != -1) w = c.getInt(wIdx)
+              if (hIdx != -1) h = c.getInt(hIdx)
+            }
+          }
+
+          val isImage = (mime ?: "").lowercase().startsWith("image/")
+          if (isImage && (w <= 0 || h <= 0)) {
+            val dims = probeImageDims(uri); w = dims.first; h = dims.second
+          }
+
+          val MAX_SIDE = 4000
+          val MAX_PIXELS = 12_000_000L
+          val needDownscale = isImage && w > 0 && h > 0 &&
+            ((w.toLong() * h.toLong()) > MAX_PIXELS || maxOf(w, h) > MAX_SIDE)
+
+          val dir = fullresDir()
+          val outExt = if (needDownscale) {
+            if ((mime ?: "").contains("png", true)) "png" else "jpg"
+          } else {
+            mimeToExt(mime)
+          }
+          val tag = if (needDownscale) "d$MAX_SIDE" else "orig"
+          val outName = "${id}_${size}_${mod}_$tag.$outExt"
+          val outFile = File(dir, outName)
+
+          if (!outFile.exists() || (!needDownscale && outFile.length() != size)) {
+            if (needDownscale) {
+              val bmp = decodeScaledBitmap(uri, w, h, MAX_SIDE)
+              writeBitmapToFile(bmp, outFile, outExt)
+              bmp.recycle()
+            } else {
+              context.contentResolver.openInputStream(uri).use { input ->
+                if (input == null) throw Exception("openInputStream null")
+                FileOutputStream(outFile).use { out ->
+                  val buf = ByteArray(64 * 1024)
+                  while (true) {
+                    val r = input.read(buf); if (r <= 0) break
+                    out.write(buf, 0, r)
+                  }
+                }
               }
             }
           }
+
+          // помечаем как недавно используемый (LRU)
+          outFile.setLastModified(System.currentTimeMillis())
+          // автоочистка по лимитам
+          enforceFullresCacheLimits()
+
+          val ret = JSObject().put("filePath", outFile.absolutePath)
+          call.resolve(ret)
+        } catch (e: Exception) {
+          call.reject("fullres error: ${e.message}")
         }
-        val ret = JSObject().put("filePath", outFile.absolutePath)
-        call.resolve(ret)
-      } catch (e: Exception) {
-        call.reject("fullres error: ${e.message}")
       }
     }
-  }
+
+
+    @PluginMethod
+    fun setFullresCacheLimits(call: PluginCall) {
+      val mb = call.getInt("maxBytesMb")
+      val maxFiles = call.getInt("maxFiles")
+      if (mb != null && mb > 0) fullresLimitBytes = mb.toLong() * 1024L * 1024L
+      if (maxFiles != null && maxFiles > 0) fullresLimitFiles = maxFiles
+      try {
+        enforceFullresCacheLimits()
+        call.resolve(JSObject().put("status", "ok"))
+      } catch (e: Exception) {
+        call.reject("set limits error: ${e.message}")
+      }
+    }
+
+    @PluginMethod
+    fun getFullresCacheInfo(call: PluginCall) {
+      val dir = fullresDir()
+      val files = dir.listFiles()?.filter { it.isFile } ?: emptyList()
+      val total = files.fold(0L) { acc, f -> acc + f.length() }
+      val ret = JSObject()
+        .put("dir", dir.absolutePath)
+        .put("files", files.size)
+        .put("totalBytes", total)
+        .put("limitBytes", fullresLimitBytes)
+        .put("limitFiles", fullresLimitFiles)
+      call.resolve(ret)
+    }
+
+    // =================== utils ===================
+
+    private fun mimeToExt(mime: String?): String {
+      val m = (mime ?: "").lowercase()
+      return when {
+        m.contains("jpeg") || m.contains("jpg") -> "jpg"
+        m.contains("png") -> "png"
+        m.contains("webp") -> "webp"
+        m.contains("heic") || m.contains("heif") -> "heic"
+        m.contains("gif") -> "gif"
+        else -> "img"
+      }
+    }
+
+    private fun probeImageDims(uri: android.net.Uri): Pair<Int, Int> {
+      return try {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri).use { s ->
+          BitmapFactory.decodeStream(s, null, opts)
+        }
+        Pair(opts.outWidth, opts.outHeight)
+      } catch (_: Exception) { Pair(0, 0) }
+    }
+
+    private fun decodeScaledBitmap(uri: android.net.Uri, w: Int, h: Int, maxSide: Int): Bitmap {
+      val tw = if (w >= h) maxSide else (w * maxSide / h)
+      val th = if (w >= h) (h * maxSide / w) else maxSide
+      return if (Build.VERSION.SDK_INT >= 28) {
+        // ImageDecoder с таргет‑размером
+        val src = ImageDecoder.createSource(context.contentResolver, uri)
+        ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+          // Если исходник уже меньше — оставим как есть
+          val iw = info.size.width; val ih = info.size.height
+          if (maxOf(iw, ih) > maxSide) decoder.setTargetSize(tw, th)
+          decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE) // экономим память
+        }
+      } else {
+        // Legacy: inSampleSize + финальный scale
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri).use { s -> BitmapFactory.decodeStream(s, null, opts) }
+        var sample = 1
+        var cw = opts.outWidth; var ch = opts.outHeight
+        while (cw / sample > maxSide * 2 || ch / sample > maxSide * 2) sample *= 2
+        val opts2 = BitmapFactory.Options().apply { inSampleSize = sample }
+        val rough = context.contentResolver.openInputStream(uri).use { s -> BitmapFactory.decodeStream(s, null, opts2) }
+        // Точный подгон
+        if (rough != null) {
+          val rw = rough.width; val rh = rough.height
+          val scale = minOf(maxSide.toFloat() / maxOf(rw, rh).toFloat(), 1f)
+          if (scale < 1f) {
+            val bmp = Bitmap.createScaledBitmap(rough, (rw * scale).toInt(), (rh * scale).toInt(), true)
+            if (bmp != rough) rough.recycle()
+            bmp
+          } else rough
+        } else {
+          throw Exception("decodeStream returned null")
+        }
+      }
+    }
+
+    private fun writeBitmapToFile(bmp: Bitmap, outFile: File, ext: String) {
+      val format = if (ext.equals("png", true)) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+      val quality = if (format == Bitmap.CompressFormat.JPEG) 92 else 100
+      FileOutputStream(outFile).use { out ->
+        if (!bmp.compress(format, quality, out)) throw Exception("compress failed")
+      }
+    }
 
   @PluginMethod
   fun clearFullresCache(call: PluginCall) {

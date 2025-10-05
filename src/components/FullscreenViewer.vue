@@ -83,7 +83,7 @@ async function ensureLoaded(i: number, size = 1600) {
   const uri = props.uris[i]
   if (images.value[uri]) return
   try {
-    const { dataUrl } = await mediaService.getThumb(uri, size, size)
+    const  dataUrl = await mediaService.getThumb(uri, size, size)
     images.value = { ...images.value, [uri]: dataUrl }
   } catch {}
 }
