@@ -1,0 +1,3 @@
+html, body, #app { height: 100%; margin: 0; background: #fafafa; color: #111; }
+button { cursor: pointer; }
+details > summary { cursor: pointer; }
