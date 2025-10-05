@@ -16,6 +16,9 @@ import com.getcapacitor.plugin.util.PermissionHelper
 import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 
 @CapacitorPlugin(
   name = "GalleryCleaner",
@@ -30,10 +33,110 @@ class GalleryCleanerPlugin : Plugin() {
   companion object {
     private const val REQUEST_DELETE = 9911
     private const val REQUEST_TRASH = 9912
+    private const val REQUEST_DELETE = 9911
+    private const val REQUEST_TRASH = 9912
+    private const val REQUEST_UNTRASH = 9913
   }
 
   private fun needPerms(): Array<String> {
     return if (Build.VERSION.SDK_INT >= 33) arrayOf("images", "video") else arrayOf("readExternal")
+  }
+
+  private fun mimeToExt(mime: String?): String {
+    val m = (mime ?: "").lowercase()
+    return when {
+      m.contains("jpeg") || m.contains("jpg") -> "jpg"
+      m.contains("png") -> "png"
+      m.contains("webp") -> "webp"
+      m.contains("heic") -> "heic"
+      m.contains("gif") -> "gif"
+      else -> "img"
+    }
+  }
+
+  @PluginMethod
+  fun getWebPathForUri(call: PluginCall) {
+    val uriStr = call.getString("uri")
+    if (uriStr == null) { call.reject("uri required"); return }
+    bridge.executorService.execute {
+      try {
+        val uri = android.net.Uri.parse(uriStr)
+        // Считаем ID/size/dateModified/mime для ключа файла
+        val projection = arrayOf(
+          MediaStore.MediaColumns._ID,
+          MediaStore.MediaColumns.SIZE,
+          MediaStore.MediaColumns.DATE_MODIFIED,
+          MediaStore.MediaColumns.MIME_TYPE
+        )
+        var id = "0"; var size = 0L; var mod = 0L; var mime: String? = null
+        context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
+          if (c.moveToFirst()) {
+            id = c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
+            size = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE))
+            mod = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED))
+            mime = c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE))
+          }
+        }
+        val ext = mimeToExt(mime)
+        val dir = File(context.cacheDir, "gc_fullres")
+        if (!dir.exists()) dir.mkdirs()
+        val name = "${id}_${size}_${mod}.$ext"
+        val outFile = File(dir, name)
+        if (!outFile.exists() || outFile.length() != size) {
+          context.contentResolver.openInputStream(uri).use { input ->
+            if (input == null) throw Exception("openInputStream null")
+            FileOutputStream(outFile).use { out ->
+              val buf = ByteArray(64 * 1024)
+              while (true) {
+                val r = input.read(buf)
+                if (r <= 0) break
+                out.write(buf, 0, r)
+              }
+            }
+          }
+        }
+        val ret = JSObject().put("filePath", outFile.absolutePath)
+        call.resolve(ret)
+      } catch (e: Exception) {
+        call.reject("fullres error: ${e.message}")
+      }
+    }
+  }
+
+  @PluginMethod
+  fun clearFullresCache(call: PluginCall) {
+    try {
+      val dir = File(context.cacheDir, "gc_fullres")
+      if (dir.exists() && dir.isDirectory) {
+        dir.listFiles()?.forEach { it.delete() }
+      }
+      call.resolve(JSObject().put("status", "ok"))
+    } catch (e: Exception) {
+      call.reject("clear cache error: ${e.message}")
+    }
+  }
+
+  @PluginMethod
+  fun listMediaPage(call: PluginCall) {
+    val type = call.getString("type", "images") // images | videos
+    val limit = call.getInt("pageSize", 200) ?: 200
+    val offset = call.getInt("offset", 0) ?: 0
+    val filter = call.getString("filter", "active") // active | trash | all
+
+    bridge.executorService.execute {
+      try {
+        val arr = JSArray()
+        if (type == "images") {
+          arr.putAll(queryImages(limit, offset, filter))
+        } else {
+          arr.putAll(queryVideos(limit, offset, filter))
+        }
+        val ret = JSObject().put("items", arr)
+        call.resolve(ret)
+      } catch (e: Exception) {
+        call.reject("listMediaPage error: ${e.message}")
+      }
+    }
   }
 
 
@@ -80,61 +183,85 @@ class GalleryCleanerPlugin : Plugin() {
     }
   }
 
-  private fun queryImages(limit: Int, offset: Int): JSONArray {
-    val projection = arrayOf(
-      MediaStore.Images.Media._ID,
-      MediaStore.Images.Media.MIME_TYPE,
-      MediaStore.Images.Media.WIDTH,
-      MediaStore.Images.Media.HEIGHT,
-      MediaStore.Images.Media.SIZE,
-      MediaStore.Images.Media.DATE_TAKEN,
-       MediaStore.Images.Media.DATE_MODIFIED,
-      MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Images.Media.RELATIVE_PATH else MediaStore.Images.Media.DATA
-    )
-    val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-      MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-    else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-
-    val sortOrder = "${MediaStore.Images.Media.DATE_TAKEN} DESC LIMIT $limit OFFSET $offset"
-    val cursor = context.contentResolver.query(collection, projection, null, null, sortOrder)
-
-    val arr = JSONArray()
-    cursor?.use {
-      val idCol = it.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-      val mimeCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
-      val wCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
-      val hCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
-      val sizeCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
-      val dateCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
-      val modCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
-      val bucketCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-      val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-        it.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH) else
-        it.getColumnIndexOrThrow(MediaStore.Images.Media.DATA)
-
-      while (it.moveToNext()) {
-        val id = it.getLong(idCol)
-        val uri = ContentUris.withAppendedId(collection, id)
-        val o = JSObject()
-        o.put("id", id.toString())
-        o.put("uri", uri.toString())
-        o.put("mime", it.getString(mimeCol))
-        o.put("width", it.getInt(wCol))
-        o.put("height", it.getInt(hCol))
-        o.put("size", it.getLong(sizeCol))
-        o.put("dateTaken", it.getLong(dateCol))
-        o.put("dateModified", it.getLong(modCol) * 1000)
-        o.put("bucket", it.getString(bucketCol) ?: "")
-        o.put("relPath", it.getString(relCol) ?: "")
-        arr.put(o)
+    private fun queryImages(limit: Int, offset: Int, filter: String): JSONArray {
+      val projection = mutableListOf(
+        MediaStore.Images.Media._ID,
+        MediaStore.Images.Media.MIME_TYPE,
+        MediaStore.Images.Media.WIDTH,
+        MediaStore.Images.Media.HEIGHT,
+        MediaStore.Images.Media.SIZE,
+        MediaStore.Images.Media.DATE_TAKEN,
+        MediaStore.Images.Media.DATE_MODIFIED,
+        MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+          MediaStore.Images.Media.RELATIVE_PATH
+        else
+          MediaStore.Images.Media.DATA
+      )
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        projection.add(MediaStore.MediaColumns.IS_TRASHED)
+        projection.add(MediaStore.MediaColumns.DATE_EXPIRES)
       }
-    }
-    return arr
-  }
 
-  private fun queryVideos(limit: Int, offset: Int): JSONArray {
-    val projection = arrayOf(
+      val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+      else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+
+      val (selection, selectionArgs) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        when (filter) {
+          "active" -> Pair("${MediaStore.MediaColumns.IS_TRASHED}=0", null)
+          "trash"  -> Pair("${MediaStore.MediaColumns.IS_TRASHED}=1", null)
+          else     -> Pair(null, null)
+        }
+      } else {
+        // На API<30 корзины нет — при запросе trash вернем пусто
+        if (filter == "trash") return JSONArray()
+        Pair(null, null)
+      }
+
+      val sortOrder = "${MediaStore.Images.Media.DATE_TAKEN} DESC LIMIT $limit OFFSET $offset"
+      val cursor = context.contentResolver.query(collection, projection.toTypedArray(), selection, selectionArgs, sortOrder)
+
+      val arr = JSONArray()
+      cursor?.use {
+        val idCol = it.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+        val mimeCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
+        val wCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+        val hCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+        val sizeCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+        val dateCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+        val modCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+        val bucketCol = it.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+        val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+          it.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH) else
+          it.getColumnIndexOrThrow(MediaStore.Images.Media.DATA)
+        val trashCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) it.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED) else -1
+        val expCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) it.getColumnIndex(MediaStore.MediaColumns.DATE_EXPIRES) else -1
+
+        while (it.moveToNext()) {
+          val id = it.getLong(idCol)
+          val uri = ContentUris.withAppendedId(collection, id)
+          val o = JSObject()
+          o.put("id", id.toString())
+          o.put("uri", uri.toString())
+          o.put("mime", it.getString(mimeCol))
+          o.put("width", it.getInt(wCol))
+          o.put("height", it.getInt(hCol))
+          o.put("size", it.getLong(sizeCol))
+          o.put("dateTaken", it.getLong(dateCol))
+          o.put("dateModified", it.getLong(modCol) * 1000) // sec -> ms
+          o.put("bucket", it.getString(bucketCol) ?: "")
+          o.put("relPath", it.getString(relCol) ?: "")
+          if (trashCol != -1) o.put("isTrashed", it.getInt(trashCol) == 1)
+          if (expCol != -1) o.put("dateExpires", it.getLong(expCol)) // ms
+          arr.put(o)
+        }
+      }
+      return arr
+    }
+
+  private fun queryVideos(limit: Int, offset: Int, filter: String): JSONArray {
+    val projection = mutableListOf(
       MediaStore.Video.Media._ID,
       MediaStore.Video.Media.MIME_TYPE,
       MediaStore.Video.Media.WIDTH,
@@ -144,14 +271,33 @@ class GalleryCleanerPlugin : Plugin() {
       MediaStore.Video.Media.DATE_MODIFIED,
       MediaStore.Video.Media.DURATION,
       MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Video.Media.RELATIVE_PATH else MediaStore.Video.Media.DATA
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        MediaStore.Video.Media.RELATIVE_PATH
+      else
+        MediaStore.Video.Media.DATA
     )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      projection.add(MediaStore.MediaColumns.IS_TRASHED)
+      projection.add(MediaStore.MediaColumns.DATE_EXPIRES)
+    }
+
     val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
       MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
     else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
 
+    val (selection, selectionArgs) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      when (filter) {
+        "active" -> Pair("${MediaStore.MediaColumns.IS_TRASHED}=0", null)
+        "trash"  -> Pair("${MediaStore.MediaColumns.IS_TRASHED}=1", null)
+        else     -> Pair(null, null)
+      }
+    } else {
+      if (filter == "trash") return JSONArray()
+      Pair(null, null)
+    }
+
     val sortOrder = "${MediaStore.Video.Media.DATE_TAKEN} DESC LIMIT $limit OFFSET $offset"
-    val cursor = context.contentResolver.query(collection, projection, null, null, sortOrder)
+    val cursor = context.contentResolver.query(collection, projection.toTypedArray(), selection, selectionArgs, sortOrder)
 
     val arr = JSONArray()
     cursor?.use {
@@ -167,6 +313,8 @@ class GalleryCleanerPlugin : Plugin() {
       val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
         it.getColumnIndexOrThrow(MediaStore.Video.Media.RELATIVE_PATH) else
         it.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
+      val trashCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) it.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED) else -1
+      val expCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) it.getColumnIndex(MediaStore.MediaColumns.DATE_EXPIRES) else -1
 
       while (it.moveToNext()) {
         val id = it.getLong(idCol)
@@ -183,10 +331,51 @@ class GalleryCleanerPlugin : Plugin() {
         o.put("duration", it.getLong(durCol))
         o.put("bucket", it.getString(bucketCol) ?: "")
         o.put("relPath", it.getString(relCol) ?: "")
+        if (trashCol != -1) o.put("isTrashed", it.getInt(trashCol) == 1)
+        if (expCol != -1) o.put("dateExpires", it.getLong(expCol))
         arr.put(o)
       }
     }
     return arr
+  }
+
+  @PluginMethod
+  fun requestUntrash(call: PluginCall) {
+    val urisArr = call.getArray("uris")
+    if (urisArr == null || urisArr.length() == 0) {
+      call.reject("uris[] required")
+      return
+    }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+      call.reject("not_supported")
+      return
+    }
+    val uris = ArrayList<android.net.Uri>()
+    for (i in 0 until urisArr.length()) {
+      uris.add(android.net.Uri.parse(urisArr.getString(i)))
+    }
+    try {
+      val pi = MediaStore.createTrashRequest(context.contentResolver, uris, false) // false = восстановить
+      saveCall(call)
+      bridge.activity?.startIntentSenderForResult(
+        pi.intentSender, REQUEST_UNTRASH, null, 0, 0, 0, null
+      )
+    } catch (e: Exception) {
+      call.reject("untrash error: ${e.message}")
+    }
+  }
+
+  override fun handleOnActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    super.handleOnActivityResult(requestCode, resultCode, data)
+    val call = savedCall ?: return
+    if (requestCode == REQUEST_DELETE || requestCode == REQUEST_TRASH || requestCode == REQUEST_UNTRASH) {
+      if (resultCode == Activity.RESULT_OK) {
+        call.resolve(JSObject().put("status", "ok"))
+      } else {
+        call.reject("user_cancelled")
+      }
+      freeSavedCall()
+    }
   }
 
   @PluginMethod

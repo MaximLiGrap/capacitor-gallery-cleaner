@@ -1,6 +1,9 @@
 import { GalleryCleaner, type MediaItem } from '@/capacitor/GalleryCleaner'
+import { Capacitor } from '@capacitor/core'
 
 const thumbCache = new Map<string, string>()
+const fullCache = new Map<string, string>()
+const fullLoading = new Set<string>()
 
 export const mediaService = {
     async ensurePermissions() {
@@ -11,19 +14,19 @@ export const mediaService = {
         }
     },
 
-    async listImagesPage(pageSize: number, offset: number) {
-        const { items } = await GalleryCleaner.listMediaPage({ type: 'images', pageSize, offset })
+    async listImagesPage(pageSize: number, offset: number, filter: 'active' | 'trash' | 'all' = 'active') {
+        const { items } = await GalleryCleaner.listMediaPage({ type: 'images', pageSize, offset, filter })
         return items
     },
 
-    async listVideosPage(pageSize: number, offset: number) {
-        const { items } = await GalleryCleaner.listMediaPage({ type: 'videos', pageSize, offset })
+    async listVideosPage(pageSize: number, offset: number, filter: 'active' | 'trash' | 'all' = 'active') {
+        const { items } = await GalleryCleaner.listMediaPage({ type: 'videos', pageSize, offset, filter })
         return items
     },
 
     async hashAndMetrics(uris: string[]) {
         const { items } = await GalleryCleaner.hashAndMetrics({ uris })
-        return items // { uri, dhash64, sharpness }[]
+        return items
     },
 
     async getThumb(uri: string, w = 200, h = 200) {
@@ -35,5 +38,27 @@ export const mediaService = {
 
     async requestDelete(uris: string[], toTrash = true) {
         return GalleryCleaner.requestDelete({ uris, trash: toTrash })
+    },
+
+    async requestUntrash(uris: string[]) {
+        return GalleryCleaner.requestUntrash({ uris })
+    },
+    async getFullResWebPath(uri: string) {
+        if (fullCache.has(uri)) return fullCache.get(uri)!
+        if (fullLoading.has(uri)) return fullCache.get(uri) ?? '' // защита от дублей
+        try {
+            fullLoading.add(uri)
+            const { filePath } = await GalleryCleaner.getWebPathForUri({ uri })
+            const webUrl = Capacitor.convertFileSrc(filePath) // http://localhost/_capacitor_file_/...
+            fullCache.set(uri, webUrl)
+            return webUrl
+        } finally {
+            fullLoading.delete(uri)
+        }
+    },
+
+    async clearFullresCache() {
+        fullCache.clear()
+        await GalleryCleaner.clearFullresCache().catch(() => null)
     }
 }
