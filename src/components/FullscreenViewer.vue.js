@@ -1,6 +1,8 @@
 import { ref, watch, onMounted, onBeforeUnmount, computed } from 'vue';
 import { mediaService } from '@/features/cleaner/services/mediaService';
 import { fmtBytes, fmtDate } from '@/features/cleaner/utils/format';
+import { StatusBar } from '@capacitor/status-bar';
+import { App } from '@capacitor/app';
 const props = defineProps();
 const emit = defineEmits();
 const index = ref(props.start ?? 0);
@@ -35,15 +37,44 @@ let pinchStartScale = 1;
 let lastTap = 0;
 const currentUri = computed(() => props.uris[index.value]);
 const currentMeta = computed(() => props.getMeta(currentUri.value) || {});
+// натуральные размеры изображений при загрузке
+const natural = ref({});
+function onImgLoad(u, e) {
+    const img = e.target;
+    natural.value[u] = { w: img.naturalWidth, h: img.naturalHeight };
+}
+// размеры “вписанного” изображения при scale=1 (fit contain)
+function baseFitDims(u) {
+    const n = natural.value[u];
+    if (!n || !n.w || !n.h)
+        return { w: Math.min(vw.value, vh.value), h: Math.min(vw.value, vh.value) };
+    const r = Math.min(vw.value / n.w, vh.value / n.h);
+    return { w: n.w * r, h: n.h * r };
+}
 function clamp(n, a, b) {
     return Math.min(b, Math.max(a, n));
 }
+// Кламп панорамирования с учётом реальных размеров
 function clampPan() {
-    const maxX = (scale.value - 1) * vw.value / 2;
-    const maxY = (scale.value - 1) * vh.value / 2;
-    tx.value = clamp(tx.value, -maxX, maxX);
-    ty.value = clamp(ty.value, -maxY, maxY);
+    const u = currentUri.value;
+    const base = baseFitDims(u);
+    const maxX = Math.max(0, (scale.value - 1) * base.w / 2);
+    const maxY = Math.max(0, (scale.value - 1) * base.h / 2);
+    tx.value = Math.max(-maxX, Math.min(maxX, tx.value));
+    ty.value = Math.max(-maxY, Math.min(maxY, ty.value));
 }
+// на время вьювера — убираем overlay статус-бара и ловим кнопу “Назад”
+let backSub = null;
+onMounted(async () => {
+    try {
+        await StatusBar.setOverlaysWebView({ overlay: false });
+    }
+    catch { }
+    backSub = await App.addListener('backButton', () => emit('close'));
+    loadAround();
+    window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onKey);
+});
 function resetView() {
     scale.value = 1;
     tx.value = 0;
@@ -81,7 +112,12 @@ onMounted(() => {
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKey);
 });
-onBeforeUnmount(() => {
+onBeforeUnmount(async () => {
+    try {
+        await StatusBar.setOverlaysWebView({ overlay: true });
+    }
+    catch { }
+    backSub?.remove?.();
     window.removeEventListener('resize', onResize);
     window.removeEventListener('keydown', onKey);
 });
@@ -225,9 +261,10 @@ const railStyle = computed(() => {
         transition: slideAnim.value ? 'transform .2s ease' : 'none'
     };
 });
+// стиль для картинки
 const imgStyle = computed(() => ({
     transform: `translate(${tx.value}px, ${ty.value}px) scale(${scale.value})`,
-    transition: pinchActive ? 'none' : undefined
+    transformOrigin: 'center center',
 }));
 const dots = computed(() => props.uris.map((u, i) => ({
     uri: u,
@@ -390,6 +427,13 @@ for (const [u] of __VLS_getVForSourceType((__VLS_ctx.uris))) {
         // @ts-ignore
         [srcFor,];
         __VLS_asFunctionalElement(__VLS_elements.img)({
+            ...{ onLoad: (...[$event]) => {
+                    if (!(__VLS_ctx.srcFor(u)))
+                        return;
+                    __VLS_ctx.onImgLoad(u, $event);
+                    // @ts-ignore
+                    [onImgLoad,];
+                } },
             src: (__VLS_ctx.srcFor(u)),
             ...{ style: (__VLS_ctx.imgStyle) },
         });

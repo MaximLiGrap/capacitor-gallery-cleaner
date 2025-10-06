@@ -12,8 +12,18 @@ import { useSettings, loadSettings } from '@/features/settings/useSettings';
 import Tooltip from '@/components/Tooltip.vue';
 import { fmtBytes, fmtDate } from '@/features/cleaner/utils/format';
 import { mediaService } from '@/features/cleaner/services/mediaService';
-const { state, itemByUri, freedPotential, ensurePermissions, scan, deleteBatch, screenshots, oldScreenshots, cancelScan, faceByUri } = useCleaner();
+const { state, itemByUri, freedPotential, ensurePermissions, scan, deleteBatch, screenshots, oldScreenshots, cancelScan, faceByUri, blurryFiltered } = useCleaner();
 const { settings, deleteToTrash } = useSettings();
+async function onScan() {
+    try {
+        // покажем системный диалог, если прав нет
+        await ensurePermissions();
+        await scan();
+    }
+    catch (e) {
+        console.error(e);
+    }
+}
 const sel = useDupSelection();
 const selectedBytes = computed(() => sel.list.value.reduce((sum, u) => sum + (itemByUri.value.get(u)?.size || 0), 0));
 function computeBestInGroup(g) {
@@ -130,7 +140,7 @@ function onDeletePermanent(uris) {
         return;
     deleteUrisPermanent(uris);
 }
-const blurryToDelete = computed(() => state.blurry.filter(b => b.sharpness < settings.blurThreshold).map(b => b.uri));
+const blurryToDelete = computed(() => blurryFiltered.value.map(b => b.uri));
 const showSettings = ref(false);
 watch(() => [settings.hdCacheMb, settings.hdCacheMaxFiles], ([mb, files]) => {
     mediaService.setFullresCacheLimits(mb, files).catch(() => null);
@@ -168,17 +178,12 @@ __VLS_asFunctionalElement(__VLS_elements.b, __VLS_elements.b)({});
 // @ts-ignore
 [fmtBytes, freedPotential,];
 __VLS_asFunctionalElement(__VLS_elements.button, __VLS_elements.button)({
-    ...{ onClick: (...[$event]) => {
-            __VLS_ctx.sel.clear();
-            __VLS_ctx.scan();
-            // @ts-ignore
-            [sel, scan,];
-        } },
+    ...{ onClick: (__VLS_ctx.onScan) },
     ...{ class: "primary" },
     disabled: (__VLS_ctx.state.scanning),
 });
 // @ts-ignore
-[state,];
+[onScan, state,];
 if (__VLS_ctx.state.scanning) {
     // @ts-ignore
     [state,];
@@ -306,6 +311,7 @@ if (__VLS_ctx.state.dupGroups.length) {
             toggleSelect: (__VLS_ctx.sel.toggle),
             selectUris: (__VLS_ctx.sel.select),
             deselectUris: (__VLS_ctx.sel.deselect),
+            thumbSize: (112),
         }));
         const __VLS_9 = __VLS_8({
             ...{ 'onOpen': {} },
@@ -318,13 +324,14 @@ if (__VLS_ctx.state.dupGroups.length) {
             toggleSelect: (__VLS_ctx.sel.toggle),
             selectUris: (__VLS_ctx.sel.select),
             deselectUris: (__VLS_ctx.sel.deselect),
+            thumbSize: (112),
         }, ...__VLS_functionalComponentArgsRest(__VLS_8));
         let __VLS_11;
         let __VLS_12;
         const __VLS_13 = ({ open: {} },
             { onOpen: ((start) => __VLS_ctx.openViewer(g, start)) });
         // @ts-ignore
-        [sel, sel, sel, sel, state, itemByUri, faceByUri, openViewer,];
+        [state, sel, sel, sel, sel, itemByUri, faceByUri, openViewer,];
         var __VLS_10;
     }
 }
@@ -333,24 +340,24 @@ var __VLS_6;
 // @ts-ignore
 const __VLS_15 = __VLS_asFunctionalComponent(FeatureCard, new FeatureCard({
     title: ('Размытые'),
-    subtitle: (__VLS_ctx.state.blurry.length + ' фото ниже порога'),
+    subtitle: (__VLS_ctx.blurryFiltered.length + ' фото ниже порога'),
 }));
 const __VLS_16 = __VLS_15({
     title: ('Размытые'),
-    subtitle: (__VLS_ctx.state.blurry.length + ' фото ниже порога'),
+    subtitle: (__VLS_ctx.blurryFiltered.length + ' фото ниже порога'),
 }, ...__VLS_functionalComponentArgsRest(__VLS_15));
 const { default: __VLS_18 } = __VLS_17.slots;
 // @ts-ignore
-[state,];
-if (__VLS_ctx.state.blurry.length) {
+[blurryFiltered,];
+if (__VLS_ctx.blurryFiltered.length) {
     // @ts-ignore
-    [state,];
+    [blurryFiltered,];
     __VLS_asFunctionalElement(__VLS_elements.div, __VLS_elements.div)({
         ...{ class: "grid" },
     });
-    for (const [b] of __VLS_getVForSourceType((__VLS_ctx.state.blurry))) {
+    for (const [b] of __VLS_getVForSourceType((__VLS_ctx.blurryFiltered))) {
         // @ts-ignore
-        [state,];
+        [blurryFiltered,];
         __VLS_asFunctionalElement(__VLS_elements.div, __VLS_elements.div)({
             ...{ class: "tile" },
             key: (b.uri),
@@ -369,12 +376,12 @@ if (__VLS_ctx.state.blurry.length) {
         (b.sharpness.toFixed(0));
     }
 }
-if (__VLS_ctx.state.blurry.length) {
+if (__VLS_ctx.blurryFiltered.length) {
     // @ts-ignore
-    [state,];
+    [blurryFiltered,];
     __VLS_asFunctionalElement(__VLS_elements.button, __VLS_elements.button)({
         ...{ onClick: (...[$event]) => {
-                if (!(__VLS_ctx.state.blurry.length))
+                if (!(__VLS_ctx.blurryFiltered.length))
                     return;
                 __VLS_ctx.deleteBatch(__VLS_ctx.blurryToDelete, __VLS_ctx.deleteToTrash);
                 // @ts-ignore

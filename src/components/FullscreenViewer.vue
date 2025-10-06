@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onBeforeUnmount, computed } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { mediaService } from '@/features/cleaner/services/mediaService'
-import { fmtBytes, fmtDate } from '@/features/cleaner/utils/format'
+import { StatusBar } from '@capacitor/status-bar'
+import { App } from '@capacitor/app'
+
+const vw = ref(window.innerWidth)
+const vh = ref(window.innerHeight)
+const index = ref(0)
 
 type Meta = {
   width?: number
@@ -24,15 +29,12 @@ const emit = defineEmits<{
   (e: 'deleteCurrent', uri: string): void
 }>()
 
-const index = ref(props.start ?? 0)
 watch(() => props.start, (s) => {
   if (typeof s === 'number') index.value = Math.min(Math.max(0, s), props.uris.length - 1)
 })
 
 const images = ref<Record<string, string>>({})
 const loading = ref(false)
-const vw = ref(window.innerWidth)
-const vh = ref(window.innerHeight)
 
 // Слайдер (когда scale=1)
 const slideDx = ref(0)
@@ -62,15 +64,39 @@ let lastTap = 0
 const currentUri = computed(() => props.uris[index.value])
 const currentMeta = computed(() => props.getMeta(currentUri.value) || {})
 
+// натуральные размеры изображений при загрузке
+// 1) Натуральные размеры изображений
+const natural = ref<Record<string, { w: number; h: number }>>({})
+function onImgLoad(u: string, e: Event) {
+  const img = e.target as HTMLImageElement
+  natural.value[u] = { w: img.naturalWidth, h: img.naturalHeight }
+}
+
+
+// 2) Базовый размер “вписанного” изображения при scale=1
+function baseFitDims(u: string) {
+  const n = natural.value[u]
+  if (!n || !n.w || !n.h) return { w: Math.min(vw.value, vh.value), h: Math.min(vh.value, vw.value) }
+  const r = Math.min(vw.value / n.w, vh.value / n.h)
+  return { w: n.w * r, h: n.h * r }
+}
+
+
+
 function clamp(n: number, a: number, b: number) {
   return Math.min(b, Math.max(a, n))
 }
+// 3) Кламп панорамирования от базового размера текущего кадра
 function clampPan() {
-  const maxX = (scale.value - 1) * vw.value / 2
-  const maxY = (scale.value - 1) * vh.value / 2
-  tx.value = clamp(tx.value, -maxX, maxX)
-  ty.value = clamp(ty.value, -maxY, maxY)
+  const u = currentUri.value
+  const base = baseFitDims(u)
+  const maxX = Math.max(0, (scale.value - 1) * base.w / 2)
+  const maxY = Math.max(0, (scale.value - 1) * base.h / 2)
+  tx.value = Math.max(-maxX, Math.min(maxX, tx.value))
+  ty.value = Math.max(-maxY, Math.min(maxY, ty.value))
 }
+
+
 function resetView() {
   scale.value = 1
   tx.value = 0
@@ -102,21 +128,26 @@ watch(() => props.uris, () => {
   loadAround()
 })
 
-onMounted(() => {
-  loadAround()
+onMounted(async () => {
+  // надежнее всего спрятать статус‑бар
+  try { await StatusBar.hide() } catch {
+    // фолбэк: отключить overlay, если hide недоступен
+    try { await StatusBar.setOverlaysWebView({ overlay: false }) } catch {}
+  }
+  backSub = await App.addListener('backButton', () => emit('close'))
   window.addEventListener('resize', onResize)
   window.addEventListener('keydown', onKey)
 })
-onBeforeUnmount(() => {
+
+onBeforeUnmount(async () => {
+  try { await StatusBar.show() } catch {
+    try { await StatusBar.setOverlaysWebView({ overlay: true }) } catch {}
+  }
+  backSub?.remove?.()
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onKey)
 })
-function onResize() { vw.value = window.innerWidth; vh.value = window.innerHeight }
-function onKey(e: KeyboardEvent) {
-  if (e.key === 'ArrowLeft') prev()
-  else if (e.key === 'ArrowRight') next()
-  else if (e.key === 'Escape') emit('close')
-}
+
 
 
 // Touch handlers: отличаем pinch/pan/slide
@@ -229,9 +260,10 @@ const railStyle = computed(() => {
     transition: slideAnim.value ? 'transform .2s ease' : 'none'
   }
 })
+// стиль для картинки
 const imgStyle = computed(() => ({
   transform: `translate(${tx.value}px, ${ty.value}px) scale(${scale.value})`,
-  transition: pinchActive ? 'none' : undefined
+  transformOrigin: 'center center',
 }))
 const dots = computed(() => props.uris.map((u, i) => ({
   uri: u,
@@ -282,6 +314,30 @@ function onWheel(e: WheelEvent) {
 
 const srcFor = (u: string) => full.value[u] || images.value[u]
 const isFullReady = (u: string) => !!full.value[u]
+
+// 4) Стиль обертки для каждого слайда: фиксируем базовые w/h, трансформ только для текущего
+function zoomStyle(u: string, i: number) {
+  const base = baseFitDims(u)
+  const isCurrent = i === index.value
+  const t = isCurrent ? `translate(${tx.value}px, ${ty.value}px) scale(${scale.value})` : 'translate(0px,0px) scale(1)'
+  return {
+    width: `${base.w}px`,
+    height: `${base.h}px`,
+    transform: t,
+    transformOrigin: 'center center',
+    willChange: 'transform'
+  }
+}
+
+// 5) Статус‑бар прячем на время вьювера + кнопка Назад
+let backSub: { remove: () => void } | null = null
+
+function onResize() { vw.value = window.innerWidth; vh.value = window.innerHeight; clampPan() }
+function onKey(e: KeyboardEvent) {
+  if (e.key === 'Escape') emit('close')
+  if (e.key === 'ArrowLeft') prev()
+  if (e.key === 'ArrowRight') next()
+}
 </script>
 
 <template>
@@ -309,9 +365,11 @@ const isFullReady = (u: string) => !!full.value[u]
     </header>
 
     <div class="rail" :style="railStyle" @mousedown="onMouseDown">
-      <div class="slide" v-for="u in uris" :key="u">
-        <img :src="srcFor(u)" v-if="srcFor(u)" :style="imgStyle" />
-        <div v-else class="loading">Загрузка…</div>
+      <div class="slide" v-for="(u, i) in uris" :key="u">
+        <div class="zoom" :style="zoomStyle(u, i)">
+          <img :src="srcFor(u)" v-if="srcFor(u)" @load="onImgLoad(u, $event)" />
+          <div v-else class="loading">Загрузка…</div>
+        </div>
       </div>
     </div>
 
@@ -319,8 +377,8 @@ const isFullReady = (u: string) => !!full.value[u]
       <div class="meta">
         <template v-if="currentMeta">
           <span v-if="currentMeta.width && currentMeta.height">{{ currentMeta.width }}×{{ currentMeta.height }}</span>
-          <span v-if="currentMeta.size">• {{ fmtBytes(currentMeta.size) }}</span>
-          <span v-if="currentMeta.dateTaken">• {{ fmtDate(currentMeta.dateTaken) }}</span>
+<!--          <span v-if="currentMeta.size">• {{ fmtBytes(currentMeta.size) }}</span>-->
+<!--          <span v-if="currentMeta.dateTaken">• {{ fmtDate(currentMeta.dateTaken) }}</span>-->
           <span v-if="currentMeta.bucket">• {{ currentMeta.bucket }}</span>
           <span v-if="currentMeta.mime">• {{ currentMeta.mime }}</span>
         </template>
@@ -349,17 +407,28 @@ const isFullReady = (u: string) => !!full.value[u]
   display: flex; align-items: center; justify-content: space-between;
   padding: 0 8px;
 }
-.bar.top { top: 0; background: linear-gradient(to bottom, rgba(0,0,0,.6), transparent); }
-.bar.bottom { bottom: 0; background: linear-gradient(to top, rgba(0,0,0,.6), transparent); }
+
+.bar.top { top: 0; background: linear-gradient(to bottom, rgba(0,0,0,.6), transparent);
+  padding-top: calc(8px + env(safe-area-inset-top, 0px)); /* безопасная зона */
+}
+.bar.bottom { bottom: 0; background: linear-gradient(to top, rgba(0,0,0,.6), transparent);
+  padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+}
 .icon { background: rgba(255,255,255,.1); border: 0; color: #fff; padding: 6px 10px; border-radius: 8px; }
 .icon.danger { background: rgba(226,61,61,.8); }
 .title { font-weight: 600; }
 
 .rail { position: absolute; top: 0; left: 0; height: 100%; display: flex; }
-.slide { width: 100vw; height: 100vh; display: grid; place-items: center; overflow: hidden; }
+.slide { width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .slide img {
-  max-width: 100vw; max-height: 100vh; object-fit: contain;
+  /* ключевые строки против искажения */
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
   will-change: transform;
+  transform-origin: center center;
 }
 
 .loading { color: #aaa; font-size: 14px; }
@@ -373,4 +442,41 @@ const isFullReady = (u: string) => !!full.value[u]
 .dot.current { background: #fff; }
 .dot.checked { outline: 2px solid #4caf50; }
 .icon.active { background: rgba(76, 175, 80, .8); }
+
+
+.fs { position: fixed; inset: 0; background: #000; color: #fff; z-index: 5000; touch-action: none; }
+
+.bar.top, .bar.bottom {
+  position: absolute; left: 0; right: 0; height: 48px;
+  display: flex; align-items: center; justify-content: space-between; padding: 0 8px;
+  z-index: 2;
+}
+.bar.top {
+  top: 0;
+  background: linear-gradient(to bottom, rgba(0,0,0,.55), transparent);
+  /* запас на вырезы (iOS) — на Android обычно 0 */
+  padding-top: calc(8px + env(safe-area-inset-top, 0px));
+}
+.bar.bottom {
+  bottom: 0;
+  background: linear-gradient(to top, rgba(0,0,0,.55), transparent);
+  padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+}
+
+.rail { position: absolute; top: 0; left: 0; height: 100%; display: flex; }
+.slide { width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.zoom  { display: flex; align-items: center; justify-content: center; }
+
+.slide img {
+  /* Картинка заполняет базовую коробку .zoom без искажений */
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  /* трансформ висит на .zoom, не на img */
+}
+
+
+
+
 </style>

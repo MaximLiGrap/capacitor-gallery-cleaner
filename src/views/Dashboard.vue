@@ -13,8 +13,18 @@ import { useSettings, loadSettings } from '@/features/settings/useSettings'
 import Tooltip from '@/components/Tooltip.vue'
 import { fmtBytes, fmtDate } from '@/features/cleaner/utils/format'
 import { mediaService } from '@/features/cleaner/services/mediaService'
-const { state, itemByUri, freedPotential, ensurePermissions, scan, deleteBatch, screenshots, oldScreenshots, cancelScan, faceByUri } = useCleaner()
+const { state, itemByUri, freedPotential, ensurePermissions, scan, deleteBatch, screenshots, oldScreenshots, cancelScan, faceByUri, blurryFiltered } = useCleaner()
 const { settings, deleteToTrash } = useSettings()
+
+async function onScan() {
+  try {
+    // покажем системный диалог, если прав нет
+    await ensurePermissions()
+    await scan()
+  } catch (e) {
+    console.error(e)
+  }
+}
 
 const sel = useDupSelection()
 const selectedBytes = computed(() =>
@@ -139,7 +149,7 @@ function onDeletePermanent(uris: string[]) {
 }
 
 
-const blurryToDelete = computed(() => state.blurry.filter(b => b.sharpness < settings.blurThreshold).map(b => b.uri))
+const blurryToDelete = computed(() => blurryFiltered.value.map(b => b.uri))
 const showSettings = ref(false)
 
 watch(() => [settings.hdCacheMb, settings.hdCacheMaxFiles], ([mb, files]) => {
@@ -160,7 +170,7 @@ onMounted(async () => {
     <header class="top">
       <h1>Чистильщик галереи</h1>
       <p class="muted">Можно освободить примерно: <b>{{ fmtBytes(freedPotential) }}</b></p>
-      <button class="primary" @click="sel.clear(); scan()" :disabled="state.scanning">Сканировать</button>
+      <button class="primary" @click="onScan" :disabled="state.scanning">Сканировать</button>
       <button v-if="state.scanning" class="danger" @click="cancelScan">Отменить</button>
       <button class="ghost" @click="showSettings = true">⚙️ Настройки</button>
       <ProgressBar v-if="state.scanning" :value="state.progress" />
@@ -191,20 +201,21 @@ onMounted(async () => {
               :toggleSelect="sel.toggle"
               :selectUris="sel.select"
               :deselectUris="sel.deselect"
+              :thumbSize="112"
               @open="(start) => openViewer(g, start as number)"
           />
         </div>
       </FeatureCard>
 
-      <FeatureCard :title="'Размытые'" :subtitle="state.blurry.length + ' фото ниже порога'">
-        <div v-if="state.blurry.length" class="grid">
-          <div class="tile" v-for="b in state.blurry" :key="b.uri">
+      <FeatureCard :title="'Размытые'" :subtitle="blurryFiltered.length + ' фото ниже порога'">
+        <div v-if="blurryFiltered.length" class="grid">
+          <div class="tile" v-for="b in blurryFiltered" :key="b.uri">
             <ThumbImg :uri="b.uri" />
             <div class="meta">S={{ b.sharpness.toFixed(0) }}</div>
           </div>
         </div>
         <button
-            v-if="state.blurry.length"
+            v-if="blurryFiltered.length"
             class="danger"
             @click="deleteBatch(blurryToDelete as string[], deleteToTrash)"
         >

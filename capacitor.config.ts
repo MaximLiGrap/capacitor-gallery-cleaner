@@ -12,6 +12,9 @@ const config: CapacitorConfig = {
     plugins: {
         // чтобы убрать сплэш на старте
         SplashScreen: { launchShowDuration: 0 }
+    },
+    android: {
+        useLegacyBridge: true
     }
 }
 

@@ -175,6 +175,10 @@ async function deleteBatch(uris: string[], toTrash: boolean | Ref<boolean> = tru
     for (const u of uris) state.sharpByUri.delete(u)
 }
 
+const blurryFiltered = computed(() =>
+    state.blurry.filter(b => b.sharpness < settings.blurThreshold)
+)
+
 export function useCleaner() {
     return {
         state,
@@ -186,6 +190,7 @@ export function useCleaner() {
         screenshots,
         oldScreenshots,
         cancelScan,
-        faceByUri
+        faceByUri,
+        blurryFiltered
     }
 }
